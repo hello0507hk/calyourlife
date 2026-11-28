@@ -899,21 +899,21 @@ const QUICK_QUESTIONS = [
 const AI_STAGES: Record<AnalysisType | 'continue', { label: string; until: number }[]> = {
   deep: [
     { label: '整理八字與七政星盤數據', until: 5 },
-    { label: 'DeepSeek · Qwen · Grok 三模型初批', until: 150 },
+    { label: 'DeepSeek · Qwen · Gemini Neon 三模型初批', until: 150 },
     { label: 'Gemini 總審：日主、格局、用神、性格', until: 330 },
     { label: 'Gemini 總審：事業感情、大運、流年', until: 510 },
     { label: '整理圖表與報告', until: 540 },
   ],
   yearly: [
     { label: '整理八字與流年星曜數據', until: 5 },
-    { label: 'DeepSeek · Qwen · Grok 三模型初批', until: 150 },
+    { label: 'DeepSeek · Qwen · Gemini Neon 三模型初批', until: 150 },
     { label: 'Gemini 總審：總評、事業、財運', until: 320 },
     { label: 'Gemini 總審：感情、健康、逐月吉凶', until: 490 },
     { label: '整理圖表與報告', until: 510 },
   ],
   yearly_qa: [
     { label: '整理命盤與問事資料', until: 5 },
-    { label: 'DeepSeek · Qwen · Grok 三模型初批', until: 150 },
+    { label: 'DeepSeek · Qwen · Gemini Neon 三模型初批', until: 150 },
     { label: 'Gemini 總審：問事吉凶與應期', until: 300 },
     { label: '整理圖表與報告', until: 320 },
   ],
@@ -1245,7 +1245,7 @@ function AiAnalysis({
   );
 
   return (
-    <SectionCard id="ai" icon={Sparkles} title="AI 星平合參會診中心" subtitle="DeepSeek · Qwen · Grok 初批，Gemini 總審" accent>
+    <SectionCard id="ai" icon={Sparkles} title="AI 星平合參會診中心" subtitle="DeepSeek · Qwen · Gemini Neon 初批，Gemini Carbon 總審" accent>
       <div className="flex flex-col gap-3">
         <SegmentedTabs tabs={ANALYSIS_TABS} value={activeTab} onChange={setActiveTab} busy={loadingTab} />
 

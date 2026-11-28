@@ -269,7 +269,7 @@ interface ResumeState {
   chapter: number;
   partial: string;
   done: string[];
-  drafts: { deepseek: string; qwen: string; grok: string };
+  drafts: { deepseek: string; qwen: string; neon: string };
 }
 
 const isTruncated = (r: StreamResult) =>
@@ -548,13 +548,6 @@ export async function POST(req: Request) {
     const deepseekKey = process.env.DEEPSEEK_API_KEY?.trim();
     const dashscopeKey = process.env.QWEN_API_KEY?.trim();
     const openrouterKey = process.env.OPENROUTER_API_KEY?.trim();
-
-    const xaiKey = (
-      process.env.XAI_API_KEY ||
-      process.env.GROK_API_KEY ||
-      process.env.XAI_KEY
-    )?.trim();
-
     const geminiKey = process.env.GEMINI_API_KEY?.trim();
 
     if (!deepseekKey) {
@@ -623,7 +616,7 @@ export async function POST(req: Request) {
      例：- 【中吉】事業有貴人提攜（官祿宮木星得地，流年印星生身）
      例：- 【小凶】下半年慎防破財，宜守不宜攻（財帛宮見羅睺，大運比劫爭財）
 2. 核心批斷必須讓一般人一眼看懂：先講結果，再講原因；不要長段論文，不要重複同一論點。
-3. 嚴禁只論八字或只論星盤；兩者相異時，用一條結論說明取捨。
+3. 嚴禁只論八字或只論星盤；八字與七政四餘星盤論斷有相違反之處（吉凶、應期、宮位所主之事），一律以七政四餘星盤為主，八字為輔，並在結論括號依據中註明「以星盤為主」。
 4. 吉凶必須直言，不可含糊，亦不可誇大；每一條都要有依據。凶象後面加半句可行化解。
 5. 提到五行時，必須寫出「木」「火」「土」「金」「水」單字（例如「用神是火，忌水」），不要只寫「火星」「水旺」而不出現五行字。
 6. 所有七政四餘批算（宮位、宮主、星曜廟旺化曜、恩仇星、大限、流年星曜過宮）都必須參考【指定七政四餘批算法則】；與一般星學書或自身認知有衝突時，一律以指定法則為準。`;
@@ -790,7 +783,7 @@ ${QIZHENG_REFERENCE_DOCS}`;
 【初稿篇幅】：你是三份初稿之一。請寫齊所有章節；三層都用條列重點，每條一行，不要長篇。結論最多 5 條。`;
 
     // ==================================================================
-    // 第一階段：DeepSeek + Qwen + Grok 三 AI 平行同步初批
+    // 第一階段：DeepSeek + Qwen + Gemini Neon 三 AI 平行同步初批
     // ==================================================================
     const draftDeadline = startedAt + DRAFT_BUDGET_MS;
     const finalDeadline = startedAt + TOTAL_BUDGET_MS;
@@ -799,7 +792,7 @@ ${QIZHENG_REFERENCE_DOCS}`;
 
     let draftDeepseek = resumeState?.drafts.deepseek ?? '';
     let draftQwen = resumeState?.drafts.qwen ?? '';
-    let draftGrok = resumeState?.drafts.grok ?? '';
+    let draftNeon = resumeState?.drafts.neon ?? '';
     if (!resumeState) {
       const deepseekPromise = callDraft('DeepSeek', 'https://api.deepseek.com/chat/completions', deepseekKey, ['deepseek-chat']);
 
@@ -812,26 +805,27 @@ ${QIZHENG_REFERENCE_DOCS}`;
         executionErrors['Qwen'] = '未設定 QWEN_API_KEY 或 OPENROUTER_API_KEY';
       }
 
-      let grokPromise: Promise<StreamResult> = Promise.resolve(EMPTY_RESULT);
-      if (xaiKey || openrouterKey) {
-        grokPromise = (async () => {
-          if (xaiKey) {
-            const r = await callDraft('Grok', 'https://api.x.ai/v1/chat/completions', xaiKey, ['grok-2-latest', 'grok-2']);
-            if (r.text.trim()) return r;
-          }
-          if (openrouterKey) return callDraft('Grok(OpenRouter)', 'https://openrouter.ai/api/v1/chat/completions', openrouterKey, ['x-ai/grok-2']);
-          return EMPTY_RESULT;
-        })();
+      let neonPromise: Promise<StreamResult> = Promise.resolve(EMPTY_RESULT);
+      if (geminiKey) {
+        neonPromise = streamGeminiChapter(
+          geminiKey,
+          `${initialSystemPrompt}\n\n${userPromptText}`,
+          draftDeadline,
+          ['gemini-4-neon', 'gemini-3.8-flash'],
+          'GeminiNeon',
+          executionErrors,
+          DRAFT_MAX_TOKENS
+        );
       } else {
-        executionErrors['Grok'] = '未設定 XAI_API_KEY / GROK_API_KEY 或 OPENROUTER_API_KEY';
+        executionErrors['GeminiNeon'] = '未設定 GEMINI_API_KEY';
       }
 
-      const [deepseekResult, qwenResult, grokResult] = await Promise.all([deepseekPromise, qwenPromise, grokPromise]);
+      const [deepseekResult, qwenResult, neonResult] = await Promise.all([deepseekPromise, qwenPromise, neonPromise]);
 
       const draftText = (r: StreamResult) => (r.text.trim() && isTruncated(r) ? `${r.text}\n\n（此初稿因長度或時限中斷，未完部分請審閱時補全）` : r.text);
       draftDeepseek = draftText(deepseekResult);
       draftQwen = draftText(qwenResult);
-      draftGrok = draftText(grokResult);
+      draftNeon = draftText(neonResult);
     }
 
     // ==================================================================
@@ -843,17 +837,14 @@ ${QIZHENG_REFERENCE_DOCS}`;
     let resumeOut: ResumeState | null = null;
 
     if (geminiKey) {
-      const remaining = finalDeadline - Date.now();
-      const proFirst = remaining > 140_000;
-      const geminiModels = proFirst
-        ? ['gemini-4-argon', 'gemini-2.5-pro', 'gemini-3.8-flash', 'gemini-2.5-flash']
-        : ['gemini-3.8-flash', 'gemini-2.5-flash', 'gemini-4-argon'];
+      const geminiModels = ['gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash', 'gemini-2.5-flash'];
 
       const chapters = reportChapters(type, targetGanZhiStr, DEEP_REPORT_YEAR);
       const reviewShared = `你是一位權威八字命理與七政四餘的總審閱官，精通子平八字、《滴天髓徵義》、《造化元鑰》、《子平一得》、神峰通考、《鄭氏星案》、《果老星宗》與《星學大成》。
 請根據命盤與初稿，寫出給命主閱讀的最終報告，不要顯示審閱過程。
 用神、格局必須唯一；男命論妻、女命論夫；有殺先論殺；地支除本氣與月令藏元外不可捉用神。
-所有七政四餘論斷必須依據【指定七政四餘批算法則】；初稿中與指定法則不符的星盤論斷，一律按法則改正或刪除。${chartOverrideBlock}
+所有七政四餘論斷必須依據【指定七政四餘批算法則】；初稿中與指定法則不符的星盤論斷，一律按法則改正或刪除。
+八字與七政四餘星盤論斷相違反時（吉凶、應期、宮位所主之事），星平合參結論一律以七政四餘星盤為主，八字為輔。${chartOverrideBlock}
 每一分析節必須含 **子平八字**、**七政四餘**、**星平合參結論**。前兩層各 3–6 條重點；核心批斷每條一行：【吉／中吉／平／小凶／凶】＋一句人話＋括號內一句依據。
 ${
         type === 'yearly_qa'
@@ -874,8 +865,8 @@ ${clipDraft(draftDeepseek) || '（未回應）'}
 【初稿節錄（Qwen）】：
 ${clipDraft(draftQwen) || '（未回應）'}
 
-【初稿節錄（Grok）】：
-${clipDraft(draftGrok) || '（未回應）'}`;
+【初稿節錄（Gemini Neon）】：
+${clipDraft(draftNeon) || '（未回應）'}`;
 
       const parts: string[] = resumeState ? resumeState.done.filter((p) => typeof p === 'string' && p.trim()) : [];
       const startChapter = Math.min(Math.max(Number(resumeState?.chapter) || 0, 0), chapters.length);
@@ -945,7 +936,7 @@ ${i === 0 ? '本段結束時不要輸出 JSON 評分。' : `上一段已完成�
           chapter: nextChapter,
           partial: pendingPartial,
           done: parts,
-          drafts: { deepseek: clipDraft(draftDeepseek), qwen: clipDraft(draftQwen), grok: clipDraft(draftGrok) },
+          drafts: { deepseek: clipDraft(draftDeepseek), qwen: clipDraft(draftQwen), neon: clipDraft(draftNeon) },
         };
       }
     } else {
@@ -971,7 +962,7 @@ ${i === 0 ? '本段結束時不要輸出 JSON 評分。' : `上一段已完成�
         targetYear,
         deepseekUsed: !!draftDeepseek,
         qwenUsed: !!draftQwen,
-        grokUsed: !!draftGrok,
+        neonUsed: !!draftNeon,
         geminiUsed: geminiUsed,
         truncated: finalTruncated,
         resume: resumeOut,
