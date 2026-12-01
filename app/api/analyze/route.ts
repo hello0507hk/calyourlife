@@ -508,6 +508,7 @@ async function streamChat(
           temperature: 0.0,
           max_tokens: DRAFT_MAX_TOKENS,
           stream: true,
+          ...(url.includes('openrouter.ai') ? { provider: { data_collection: 'deny' } } : {}),
           messages: [
             { role: 'system', content: system },
             { role: 'user', content: user },
