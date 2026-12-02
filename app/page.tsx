@@ -881,6 +881,8 @@ interface ReportState {
   fromCache?: boolean;
 }
 
+const MAX_AUTO_CONTINUE = 6;
+
 const ANALYSIS_TABS = [
   { id: 'deep', label: '深度解盤', icon: WandSparkles },
   { id: 'yearly', label: '流年批算', icon: CalendarDays },
@@ -1157,11 +1159,10 @@ function AiAnalysis({
       }
       if (data.result) {
         const resume = data.meta?.resume ?? undefined;
-        setReports((r) => ({
-          ...r,
-          [type]: { text: data.result, year, question: q, resume },
-        }));
-        if (!resume) await archiveReport(type, data.result, year, q);
+        const entry = { text: data.result, year, question: q, resume };
+        setReports((r) => ({ ...r, [type]: entry }));
+        if (resume) await continueUntilDone(type, entry);
+        else await archiveReport(type, data.result, year, q);
       } else {
         failed(data.error || '分析失敗，請重新批算。');
       }
@@ -1189,6 +1190,39 @@ function AiAnalysis({
     return res.json();
   };
 
+  // Keeps requesting the remaining chapters until the server stops returning a resume token.
+  const continueUntilDone = async (type: AnalysisType, start: ReportState) => {
+    let current = start;
+    setContinuing(true);
+    try {
+      for (let round = 0; current.resume && round < MAX_AUTO_CONTINUE; round++) {
+        setStartedAt(nowMs());
+        let data;
+        try {
+          data = await requestReport(type, current.year ?? targetYear, current.question ?? '', current.resume);
+        } catch {
+          data = { error: '請求發送失敗，請檢查網絡連線。' };
+        }
+        if (!data.result) {
+          const error = data.error || '續寫失敗，請按下方按鈕再試一次。';
+          setReports((r) => ({ ...r, [type]: { ...current, error } }));
+          return;
+        }
+        const resume = data.meta?.resume ?? undefined;
+        const stalled = resume && data.result.length <= current.text.length;
+        current = { ...current, text: data.result, resume, error: undefined };
+        setReports((r) => ({ ...r, [type]: current }));
+        if (stalled) {
+          setReports((r) => ({ ...r, [type]: { ...current, error: '續寫未有進展，請按下方按鈕再試一次。' } }));
+          return;
+        }
+      }
+      if (!current.resume) await archiveReport(type, current.text, current.year, current.question);
+    } finally {
+      setContinuing(false);
+    }
+  };
+
   const handleContinue = async (type: AnalysisType) => {
     const current = reports[type];
     if (loadingTab || !current.resume) return;
@@ -1197,25 +1231,10 @@ function AiAnalysis({
       return;
     }
     setLoadingTab(type);
-    setStartedAt(nowMs());
-    setContinuing(true);
     try {
-      const data = await requestReport(type, current.year ?? targetYear, current.question ?? '', current.resume);
-      if (data.result) {
-        const resume = data.meta?.resume ?? undefined;
-        setReports((r) => ({
-          ...r,
-          [type]: { ...current, text: data.result, resume, error: undefined },
-        }));
-        if (!resume) await archiveReport(type, data.result, current.year, current.question);
-      } else {
-        setReports((r) => ({ ...r, [type]: { ...current, error: data.error || '續寫失敗，請再試一次。' } }));
-      }
-    } catch {
-      setReports((r) => ({ ...r, [type]: { ...current, error: '請求發送失敗，請檢查網絡連線。' } }));
+      await continueUntilDone(type, { ...current, error: undefined });
     } finally {
       setLoadingTab(null);
-      setContinuing(false);
     }
   };
 
@@ -1406,7 +1425,7 @@ function AiAnalysis({
             {continuing ? (
               <AiLoading type="continue" startedAt={startedAt} />
             ) : (
-              <p className="text-xs leading-relaxed text-amber-200/90">報告尚未全部寫完。可先閱讀以上章節，看完後按下方按鈕生成餘下部分。</p>
+              <p className="text-xs leading-relaxed text-amber-200/90">報告尚未全部寫完，自動續寫已暫停。請按下方按鈕繼續生成餘下部分。</p>
             )}
             {report.error && !continuing && <p className="text-xs text-red-300">{report.error}</p>}
             <button
