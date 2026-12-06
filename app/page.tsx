@@ -273,8 +273,8 @@ const ENTRY_NOTICES = [
   {
     icon: MonitorSmartphone,
     tone: 'text-amber-400',
-    title: '請保持畫面開啟',
-    text: 'AI 運算期間，請勿縮小或關閉視窗，並保持屏幕開啟，否則運算可能中斷。',
+    title: '可切換視窗或關閉屏幕',
+    text: '報告由後台生成，縮小視窗或鎖屏都不會中斷；完成後自動存檔並寄到你的電郵，回來時會接上進度。',
   },
   {
     icon: Clock,
@@ -876,12 +876,26 @@ interface ReportState {
   year?: number;
   question?: string;
   resume?: unknown;
+  jobId?: string;
   error?: string;
   failed?: boolean;
   fromCache?: boolean;
 }
 
-const MAX_AUTO_CONTINUE = 6;
+interface JobInfo {
+  id: string;
+  type: AnalysisType;
+  year?: number;
+  question?: string;
+  chartId?: string;
+  status: 'running' | 'done' | 'failed' | 'paused';
+  round: number;
+  error?: string;
+  archive?: { saved: boolean; emailed: boolean; emailError?: string; error?: string };
+  createdAt: number;
+  updatedAt: number;
+  text: string;
+}
 
 const ANALYSIS_TABS = [
   { id: 'deep', label: '深度解盤', icon: WandSparkles },
@@ -959,7 +973,7 @@ function AiLoading({ type, startedAt }: { type: AnalysisType | 'continue'; start
           <div className="font-serif text-sm font-bold text-amber-100 sm:text-base">
             {type === 'continue' ? '正在生成餘下報告' : '多個 AI 模型正在會診'}
           </div>
-          <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400 sm:text-xs">請勿縮小或關閉視窗，並保持屏幕開啟。</p>
+          <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400 sm:text-xs">報告在後台生成，可切換視窗或關閉屏幕；完成後會自動存檔並寄到你的電郵。</p>
         </div>
       </div>
 
@@ -1049,6 +1063,8 @@ function AiAnalysis({
   const [continuing, setContinuing] = useState(false);
   const [startedAt, setStartedAt] = useState(0);
   const [archiveNote, setArchiveNote] = useState('');
+  const pollRef = useRef(0);
+  const wakeRef = useRef<(() => void) | null>(null);
 
   const yearLuck = luck.find((p) => targetYear >= p.startYear && targetYear <= p.endYear);
   const yearLabel = `${targetYear} ${yearGanZhi(targetYear)}年`;
@@ -1108,23 +1124,86 @@ function AiAnalysis({
     }
   };
 
-  const archiveReport = async (type: AnalysisType, text: string, year?: number, q?: string) => {
-    const chart = chartPayloadFromBazi(baziData, chartForm);
-    if (!chart) return;
+  const noteFromArchive = (a?: { saved: boolean; emailed: boolean; emailError?: string; error?: string }) => {
+    if (!a) return '';
+    if (!a.saved) return a.error || '報告存檔失敗，可稍後在「我的命盤」重試。';
+    return a.emailed ? '報告已存入你的電郵資料夾，並已寄到你的電郵。' : a.emailError || '報告已存入你的電郵資料夾。';
+  };
+
+  const markFailed = (type: AnalysisType, error: string, year?: number, q?: string) => {
+    setReports((r) => ({ ...r, [type]: { text: '', year, question: q, failed: true, error } }));
+    setLoadingTab(null);
+    setContinuing(false);
+  };
+
+  // Sleep that ends early when the tab/phone wakes up, so progress refreshes immediately.
+  const sleepOrWake = (ms: number) =>
+    new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        wakeRef.current = null;
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      wakeRef.current = done;
+    });
+
+  // The server writes the whole report in the background; here we only watch its progress.
+  const followJob = async (type: AnalysisType, jobId: string, fallback: { year?: number; question?: string }) => {
+    const token = ++pollRef.current;
+    setLoadingTab(type);
+    setContinuing(false);
+    let misses = 0;
     try {
-      const result = await saveReportToAccount({
-        text,
-        type,
-        year,
-        question: q,
-        chart,
-        sendEmail: true,
-      });
-      if (result.emailed) setArchiveNote('報告已存入你的電郵資料夾，並已寄到你的電郵。');
-      else setArchiveNote(result.emailError || '報告已存入你的電郵資料夾。');
-      onReportsSaved?.();
-    } catch {
-      setArchiveNote('報告存檔或寄信失敗，可稍後在「我的命盤」重試。');
+      while (pollRef.current === token) {
+        let job: JobInfo;
+        try {
+          const res = await fetch(`/api/analyze?jobId=${encodeURIComponent(jobId)}`, { cache: 'no-store' });
+          const data = await res.json();
+          if (!res.ok || !data.job) throw new Error(data.error || 'job missing');
+          job = data.job;
+          misses = 0;
+        } catch {
+          // Tolerate short network drops (e.g. phone just woke up).
+          if (++misses >= 8) {
+            markFailed(type, '與伺服器失去連線，報告仍可能在後台生成。請稍後重新整理頁面查看。', fallback.year, fallback.question);
+            return;
+          }
+          await sleepOrWake(4000);
+          continue;
+        }
+        if (pollRef.current !== token) return;
+
+        setStartedAt(job.createdAt);
+        const base = { year: job.year ?? fallback.year, question: job.question ?? fallback.question, jobId: job.id };
+
+        if (job.status === 'done') {
+          setReports((r) => ({ ...r, [type]: { text: job.text, ...base } }));
+          setArchiveNote(noteFromArchive(job.archive));
+          onReportsSaved?.();
+          return;
+        }
+        if (job.status === 'failed') {
+          markFailed(type, job.error || '分析失敗，請重新批算。', base.year, base.question);
+          return;
+        }
+        if (job.status === 'paused') {
+          setReports((r) => ({ ...r, [type]: { text: job.text, ...base, resume: true, error: job.error } }));
+          return;
+        }
+
+        // running
+        if (job.text) {
+          setReports((r) => ({ ...r, [type]: { text: job.text, ...base, resume: true } }));
+          setContinuing(true);
+        }
+        await sleepOrWake(3500);
+      }
+    } finally {
+      if (pollRef.current === token) {
+        setLoadingTab(null);
+        setContinuing(false);
+      }
     }
   };
 
@@ -1149,94 +1228,124 @@ function AiAnalysis({
     setStartedAt(nowMs());
     setArchiveNote('');
     setReports((r) => ({ ...r, [type]: { text: '' } }));
-    const failed = (error: string) =>
-      setReports((r) => ({ ...r, [type]: { text: '', year, question: q, failed: true, error } }));
     try {
-      const data = await requestReport(type, year, q);
-      if (data.code === 'LOGIN_REQUIRED' || data.error?.includes('登入')) {
-        failed(data.error || '請先以電郵登入。');
+      const archiveChart = chartPayloadFromBazi(baziData, chartForm);
+      const res = await fetch('/api/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type,
+          baziData,
+          userNotes: '',
+          ...(chartId ? { chartId } : {}),
+          ...(archiveChart ? { archiveChart } : {}),
+          ...(type !== 'deep' && { targetYear: year }),
+          ...(type === 'yearly_qa' && { question: q }),
+        }),
+      });
+      const data = await res.json();
+      if (!data.jobId) {
+        markFailed(type, data.error || '分析失敗，請重新批算。', year, q);
         return;
       }
-      if (data.result) {
-        const resume = data.meta?.resume ?? undefined;
-        const entry = { text: data.result, year, question: q, resume };
-        setReports((r) => ({ ...r, [type]: entry }));
-        if (resume) await continueUntilDone(type, entry);
-        else await archiveReport(type, data.result, year, q);
-      } else {
-        failed(data.error || '分析失敗，請重新批算。');
+      const jobType: AnalysisType = data.type ?? type;
+      if (data.reused) {
+        setActiveTab(jobType);
+        if (data.year) setTargetYear(data.year);
+        setArchiveNote('已有一份報告正在後台生成，已為你接上進度。');
       }
+      await followJob(jobType, data.jobId, { year: data.year ?? year, question: data.question ?? q });
     } catch {
-      failed('連線中斷或伺服器逾時，分析失敗。請檢查網絡後重新批算。');
-    } finally {
-      setLoadingTab(null);
+      markFailed(type, '連線中斷，未能啟動後台報告。請檢查網絡後重新批算。', year, q);
     }
   };
 
-  const requestReport = async (type: AnalysisType, year: number, q: string, resume?: unknown) => {
-    const res = await fetch('/api/analyze', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        type,
-        baziData,
-        userNotes: '',
-        ...(chartId ? { chartId } : {}),
-        ...(type !== 'deep' && { targetYear: year }),
-        ...(type === 'yearly_qa' && { question: q }),
-        ...(resume ? { resume } : {}),
-      }),
-    });
-    return res.json();
-  };
-
-  // Keeps requesting the remaining chapters until the server stops returning a resume token.
-  const continueUntilDone = async (type: AnalysisType, start: ReportState) => {
-    let current = start;
-    setContinuing(true);
-    try {
-      for (let round = 0; current.resume && round < MAX_AUTO_CONTINUE; round++) {
-        setStartedAt(nowMs());
-        let data;
-        try {
-          data = await requestReport(type, current.year ?? targetYear, current.question ?? '', current.resume);
-        } catch {
-          data = { error: '請求發送失敗，請檢查網絡連線。' };
-        }
-        if (!data.result) {
-          const error = data.error || '續寫失敗，請按下方按鈕再試一次。';
-          setReports((r) => ({ ...r, [type]: { ...current, error } }));
-          return;
-        }
-        const resume = data.meta?.resume ?? undefined;
-        const stalled = resume && data.result.length <= current.text.length;
-        current = { ...current, text: data.result, resume, error: undefined };
-        setReports((r) => ({ ...r, [type]: current }));
-        if (stalled) {
-          setReports((r) => ({ ...r, [type]: { ...current, error: '續寫未有進展，請按下方按鈕再試一次。' } }));
-          return;
-        }
-      }
-      if (!current.resume) await archiveReport(type, current.text, current.year, current.question);
-    } finally {
-      setContinuing(false);
-    }
-  };
-
+  // Backup when background auto-continue paused: ask the server to carry on from where it stopped.
   const handleContinue = async (type: AnalysisType) => {
     const current = reports[type];
-    if (loadingTab || !current.resume) return;
+    if (loadingTab || !current.jobId) return;
     if (!(await ensureLoggedIn())) {
       setArchiveNote('請先以電郵登入，才可繼續解盤。');
       return;
     }
     setLoadingTab(type);
+    setStartedAt(nowMs());
     try {
-      await continueUntilDone(type, { ...current, error: undefined });
-    } finally {
+      const res = await fetch('/api/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jobContinue: current.jobId }),
+      });
+      const data = await res.json();
+      if (!data.jobId) {
+        setReports((r) => ({ ...r, [type]: { ...current, error: data.error || '續寫失敗，請再試一次。' } }));
+        setLoadingTab(null);
+        return;
+      }
+      setReports((r) => ({ ...r, [type]: { ...current, error: undefined } }));
+      await followJob(type, data.jobId, { year: current.year, question: current.question });
+    } catch {
+      setReports((r) => ({ ...r, [type]: { ...current, error: '請求發送失敗，請檢查網絡連線。' } }));
       setLoadingTab(null);
     }
   };
+
+  // Wake the progress watcher as soon as the tab/phone comes back, and stop watching on unmount.
+  useEffect(() => {
+    const wake = () => {
+      if (document.visibilityState === 'visible') wakeRef.current?.();
+    };
+    document.addEventListener('visibilitychange', wake);
+    window.addEventListener('focus', wake);
+    window.addEventListener('online', wake);
+    window.addEventListener('pageshow', wake);
+    return () => {
+      document.removeEventListener('visibilitychange', wake);
+      window.removeEventListener('focus', wake);
+      window.removeEventListener('online', wake);
+      window.removeEventListener('pageshow', wake);
+      pollRef.current += 1;
+    };
+  }, []);
+
+  // After a reload or coming back later: re-attach to a report the server is still writing.
+  useEffect(() => {
+    if (!loggedIn) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const qs = chartId ? `&chartId=${encodeURIComponent(chartId)}` : '';
+        const res = await fetch(`/api/analyze?active=1${qs}`, { cache: 'no-store' });
+        const data = await res.json();
+        const job = data.job as JobInfo | null;
+        if (cancelled || !job || (job.status !== 'running' && job.status !== 'paused')) return;
+        setActiveTab(job.type);
+        if (job.year) setTargetYear(job.year);
+        setStartedAt(job.createdAt);
+        setReports((r) => ({
+          ...r,
+          [job.type]: {
+            text: job.text,
+            year: job.year,
+            question: job.question,
+            jobId: job.id,
+            ...(job.status === 'paused' || job.text ? { resume: true } : {}),
+            ...(job.status === 'paused' ? { error: job.error } : {}),
+          },
+        }));
+        if (job.status === 'running') {
+          setArchiveNote('報告仍在後台生成，已為你接回進度。');
+          followJob(job.type, job.id, { year: job.year, question: job.question });
+        }
+      } catch {
+        // ignore
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loggedIn, chartId]);
 
   const loading = loadingTab === activeTab;
   const report = reports[activeTab];

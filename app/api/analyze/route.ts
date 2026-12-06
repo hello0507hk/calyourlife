@@ -1,10 +1,26 @@
+import { randomBytes } from 'node:crypto';
 import { NextResponse, after } from 'next/server';
 import { AI_SERVICES, recordService } from '@/lib/stats';
 import { ADMIN_REFERENCE_DOCS } from '@/lib/adminKnowledge';
 import { QIZHENG_REFERENCE_DOCS } from '@/lib/qizhengKnowledge';
 import { calculateQizheng, ZODIAC_BRANCHES } from '@/lib/qizheng';
-import { getSession } from '@/lib/userAuth';
+import { getSession, type UserSession } from '@/lib/userAuth';
 import { findChartForBirth } from '@/lib/userStore';
+import { redis } from '@/lib/redis';
+import { archiveReportForUser } from '@/lib/reportArchive';
+import {
+  clearActiveJob,
+  createJob,
+  getActiveJob,
+  getJob,
+  getJobInput,
+  getJobOut,
+  publicJob,
+  setActiveJob,
+  setJobOut,
+  updateJob,
+  type JobMeta,
+} from '@/lib/analysisJobs';
 
 // 1. 強制動態獲取環境變數，禁止靜態快取
 export const dynamic = 'force-dynamic';
@@ -593,21 +609,22 @@ async function streamChat(
   return EMPTY_RESULT;
 }
 
-// API Route 主入口
-export async function POST(req: Request) {
+interface RunHooks {
+  /** Called after each finished chapter with the report text written so far. */
+  onChapters?: (text: string) => Promise<void> | void;
+}
+
+// 單輪分析（初批 + 總審閱）。startedAt 為整個函式請求開始時間，用以計算時限。
+async function runAnalysis(
+  input: any,
+  session: UserSession,
+  startedAt: number,
+  hooks?: RunHooks
+): Promise<NextResponse> {
   const executionErrors: Record<string, string> = {};
-  const startedAt = Date.now();
 
   try {
-    const session = await getSession();
-    if (!session) {
-      return NextResponse.json(
-        { error: '請先以電郵登入，才可進行深度解盤、流年批算或問事。', code: 'LOGIN_REQUIRED' },
-        { status: 401 }
-      );
-    }
-
-    const { type = 'deep', baziData, userNotes, targetYear = 2026, question, resume, chartId } = await req.json();
+    const { type = 'deep', baziData, userNotes, targetYear = 2026, question, resume, chartId } = input;
     const resumeState: ResumeState | null =
       resume && Array.isArray(resume.done) && resume.drafts ? resume : null;
 
@@ -1012,6 +1029,11 @@ ${i === 0 ? '' : `上一段已完成，結尾如下（供銜接，勿重寫）�
           break;
         }
         parts.push(done.text.trim());
+        try {
+          await hooks?.onChapters?.(parts.join('\n\n---\n\n'));
+        } catch (err) {
+          console.error('[analyze] progress hook failed', err);
+        }
       }
 
       const written = pendingPartial ? [...parts, pendingPartial] : parts;
@@ -1069,4 +1091,247 @@ ${i === 0 ? '' : `上一段已完成，結尾如下（供銜接，勿重寫）�
       { status: 500 }
     );
   }
+}
+
+// ======================================================================
+// 後台任務：瀏覽器只負責啟動與查詢進度，伺服器自行寫完全份報告、存檔並寄信。
+// 單一函式最長 800 秒，寫不完時由伺服器自行呼叫下一輪（新的函式實例）接續。
+// ======================================================================
+const MAX_JOB_ROUNDS = 8;
+const JOB_STALE_MS = 20 * 60_000;
+
+async function triggerNextRound(job: JobMeta): Promise<boolean> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(`${job.origin}/api/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jobRun: true, jobId: job.id, runToken: job.runToken }),
+        signal: AbortSignal.timeout(25_000),
+      });
+      if (res.ok) return true;
+    } catch (err) {
+      console.error('[analyze] chain next round failed', err);
+    }
+  }
+  return false;
+}
+
+async function runJobRound(jobId: string, t0: number) {
+  const job = await getJob(jobId);
+  if (!job || job.status !== 'running') return;
+
+  const input = await getJobInput<Record<string, any>>(jobId);
+  if (!input) {
+    await updateJob(jobId, { status: 'failed', error: '找不到任務資料，請重新批算。' });
+    await clearActiveJob(job.uid, jobId);
+    return;
+  }
+
+  const out = await getJobOut(jobId);
+  const session: UserSession = { email: job.email, uid: job.uid, createdAt: job.createdAt };
+
+  let data: any;
+  try {
+    const res = await runAnalysis(
+      { ...input, ...(out.resume ? { resume: out.resume } : {}) },
+      session,
+      t0,
+      {
+        onChapters: async (text) => {
+          await setJobOut(jobId, { text, resume: out.resume });
+          await updateJob(jobId, {});
+        },
+      }
+    );
+    data = await res.json();
+  } catch (err: any) {
+    data = { error: err?.message || '伺服器內部錯誤' };
+  }
+
+  const round = job.round + 1;
+
+  if (!data?.result) {
+    const hasText = !!out.text;
+    await updateJob(jobId, {
+      status: hasText ? 'paused' : 'failed',
+      round,
+      error: data?.error || '分析失敗，請重新批算。',
+    });
+    if (!hasText) await clearActiveJob(job.uid, jobId);
+    return;
+  }
+
+  const resume = data.meta?.resume ?? undefined;
+  if (resume) {
+    const stalled = String(data.result).length <= out.text.length;
+    await setJobOut(jobId, { text: data.result, resume });
+    if (stalled || round >= MAX_JOB_ROUNDS) {
+      await updateJob(jobId, {
+        status: 'paused',
+        round,
+        error: stalled ? '續寫未有進展，請按下方按鈕再試一次。' : '報告仍未寫完，請按下方按鈕繼續。',
+      });
+      return;
+    }
+    const next = await updateJob(jobId, { round, error: undefined });
+    if (!next || !(await triggerNextRound(next))) {
+      await updateJob(jobId, { status: 'paused', error: '自動續寫未能啟動，請按下方按鈕繼續。' });
+    }
+    return;
+  }
+
+  // 全份完成：由伺服器存檔並寄信，不倚賴瀏覽器仍然開著。
+  await setJobOut(jobId, { text: data.result });
+  let archive: JobMeta['archive'];
+  if (input.archiveChart) {
+    const archived = await archiveReportForUser(session, {
+      text: data.result,
+      type: job.type,
+      year: job.year,
+      question: job.question,
+      chart: input.archiveChart,
+      sendEmail: true,
+    });
+    archive =
+      archived.status === 200
+        ? {
+            saved: true,
+            emailed: (archived.json as { emailed: boolean }).emailed,
+            emailError: (archived.json as { emailError?: string }).emailError,
+          }
+        : { saved: false, emailed: false, error: (archived.json as { error: string }).error };
+  } else {
+    archive = { saved: false, emailed: false, error: '缺少命盤資料，未能自動存檔。' };
+  }
+  await updateJob(jobId, { status: 'done', round, error: undefined, archive });
+  await clearActiveJob(job.uid, jobId);
+}
+
+function requestOrigin(req: Request) {
+  const host = req.headers.get('x-forwarded-host') || req.headers.get('host') || new URL(req.url).host;
+  const proto = req.headers.get('x-forwarded-proto') || (host.startsWith('localhost') ? 'http' : 'https');
+  return `${proto}://${host}`;
+}
+
+export async function POST(req: Request) {
+  const t0 = Date.now();
+  if (!redis) {
+    return NextResponse.json({ error: '尚未連接資料庫，暫時無法在後台生成報告。' }, { status: 503 });
+  }
+
+  let body: Record<string, any>;
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ error: '無效的請求。' }, { status: 400 });
+  }
+
+  // 伺服器自行接續下一輪（以任務內的一次性令牌驗證，不經瀏覽器）
+  if (body.jobRun) {
+    const job = await getJob(String(body.jobId || ''));
+    if (!job || job.runToken !== body.runToken || job.status !== 'running') {
+      return NextResponse.json({ error: '無效的任務。' }, { status: 403 });
+    }
+    after(() => runJobRound(job.id, t0).catch((e) => console.error('[analyze] job round failed', e)));
+    return NextResponse.json({ ok: true }, { status: 202 });
+  }
+
+  const session = await getSession();
+  if (!session) {
+    return NextResponse.json(
+      { error: '請先以電郵登入，才可進行深度解盤、流年批算或問事。', code: 'LOGIN_REQUIRED' },
+      { status: 401 }
+    );
+  }
+
+  // 自動續寫中斷後，由使用者按鈕手動接續
+  if (body.jobContinue) {
+    const job = await getJob(String(body.jobContinue));
+    if (!job || job.uid !== session.uid) {
+      return NextResponse.json({ error: '找不到此任務。' }, { status: 404 });
+    }
+    if (job.status !== 'paused') {
+      return NextResponse.json({ error: '此任務現時不需要接續。' }, { status: 409 });
+    }
+    const resumed = await updateJob(job.id, { status: 'running', error: undefined });
+    await setActiveJob(session.uid, job.id);
+    after(() => runJobRound(job.id, t0).catch((e) => console.error('[analyze] job round failed', e)));
+    return NextResponse.json({ jobId: job.id, type: resumed?.type ?? job.type });
+  }
+
+  // 每個帳號同一時間只允許一份後台報告，重複啟動則接回原任務
+  const existing = await getActiveJob(session.uid);
+  if (existing && existing.status === 'running' && Date.now() - existing.updatedAt < JOB_STALE_MS) {
+    return NextResponse.json({
+      jobId: existing.id,
+      reused: true,
+      type: existing.type,
+      year: existing.year,
+      question: existing.question,
+    });
+  }
+
+  const type = ['deep', 'yearly', 'yearly_qa'].includes(body.type) ? body.type : 'deep';
+  const id = randomBytes(10).toString('hex');
+  const input = {
+    type,
+    baziData: body.baziData,
+    userNotes: body.userNotes,
+    targetYear: body.targetYear,
+    question: body.question,
+    chartId: body.chartId,
+    archiveChart: body.archiveChart,
+  };
+  const job = await createJob(
+    {
+      id,
+      uid: session.uid,
+      email: session.email,
+      type,
+      year: type === 'deep' ? undefined : Number(body.targetYear) || undefined,
+      question: type === 'yearly_qa' && typeof body.question === 'string' ? body.question.slice(0, 200) : undefined,
+      chartId: typeof body.chartId === 'string' ? body.chartId : undefined,
+      runToken: randomBytes(16).toString('hex'),
+      origin: requestOrigin(req),
+    },
+    input
+  );
+
+  after(() => runJobRound(job.id, t0).catch((e) => console.error('[analyze] job round failed', e)));
+  return NextResponse.json({ jobId: job.id, type });
+}
+
+export async function GET(req: Request) {
+  const session = await getSession();
+  if (!session) return NextResponse.json({ error: '請先登入。', code: 'LOGIN_REQUIRED' }, { status: 401 });
+  if (!redis) return NextResponse.json({ error: '尚未連接資料庫。' }, { status: 503 });
+
+  const params = new URL(req.url).searchParams;
+  let job: JobMeta | null = null;
+
+  if (params.get('active') === '1') {
+    job = await getActiveJob(session.uid);
+    const chartId = params.get('chartId');
+    if (job && chartId && job.chartId && job.chartId !== chartId) job = null;
+    if (!job) return NextResponse.json({ job: null });
+  } else {
+    job = await getJob(params.get('jobId') || '');
+    if (!job || job.uid !== session.uid) {
+      return NextResponse.json({ error: '找不到此任務。' }, { status: 404 });
+    }
+  }
+
+  // 後台長時間沒有任何進度（例如函式被中止），標示為暫停，讓使用者可按鈕接續
+  if (job.status === 'running' && Date.now() - job.updatedAt > JOB_STALE_MS) {
+    const out = await getJobOut(job.id);
+    job =
+      (await updateJob(job.id, {
+        status: out.text ? 'paused' : 'failed',
+        error: '後台生成中斷，請按下方按鈕接續或重新批算。',
+      })) || job;
+  }
+
+  const out = await getJobOut(job.id);
+  return NextResponse.json({ job: publicJob(job, out.text) });
 }
