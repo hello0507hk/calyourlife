@@ -925,10 +925,9 @@ const AI_STAGES: Record<AnalysisType | 'continue', { label: string; until: numbe
   yearly: [
     { label: '整理八字與流年星曜數據', until: 5 },
     { label: 'DeepSeek · Qwen · Gemini Neon 三模型初批', until: 150 },
-    { label: 'Gemini 總審：總評、事業', until: 330 },
-    { label: 'Gemini 總審：財運、感情', until: 510 },
-    { label: 'Gemini 總審：健康、逐月吉凶', until: 690 },
-    { label: '整理圖表與報告', until: 720 },
+    { label: 'Gemini 總審：整體運程', until: 280 },
+    { label: 'Gemini 總審：事業、財運、感情、健康、逐月吉凶', until: 400 },
+    { label: '整理圖表與報告', until: 420 },
   ],
   yearly_qa: [
     { label: '整理命盤與問事資料', until: 5 },
