@@ -266,7 +266,7 @@ function SegmentedTabs<T extends string>({
 const FEATURES = [
   { icon: LayoutGrid, title: '子平八字', text: '真太陽時校正，四柱藏干餘氣十神，大運年份一目了然。' },
   { icon: Star, title: '七政四餘', text: '以 Moira 為藍本，十二宮、廿八宿、七政四餘與神煞俱全。' },
-  { icon: Sparkles, title: 'AI 會診', text: '多模型聯合批算，深度解盤、流年批算與問事，配圖表解讀。' },
+  { icon: Sparkles, title: 'AI 會診', text: '聯合會診批算，深度解盤、流年批算與問事，配圖表解讀。' },
 ];
 
 const ENTRY_NOTICES = [
@@ -280,7 +280,7 @@ const ENTRY_NOTICES = [
     icon: Clock,
     tone: 'text-amber-400',
     title: '需時約 5–10 分鐘',
-    text: '整個運算過程繁複，由多個 AI 模型會診及總審，請耐心等候。',
+    text: '整個運算過程繁複，會先會診再總審，請耐心等候。',
   },
   {
     icon: AlertTriangle,
@@ -915,28 +915,28 @@ const QUICK_QUESTIONS = [
 const AI_STAGES: Record<AnalysisType | 'continue', { label: string; until: number }[]> = {
   deep: [
     { label: '整理八字與七政星盤數據', until: 5 },
-    { label: 'DeepSeek · Qwen · Gemini Neon 三模型初批', until: 150 },
-    { label: 'Gemini 總審：日主、格局、用神、性格', until: 330 },
-    { label: 'Gemini 總審：出身、事業、感情、健康', until: 450 },
-    { label: 'Gemini 總審：大運逐運詳批', until: 620 },
-    { label: 'Gemini 總審：流年評語', until: 720 },
+    { label: '初步會診', until: 150 },
+    { label: '總審：日主、格局、用神、性格', until: 330 },
+    { label: '總審：出身、事業、感情、健康', until: 450 },
+    { label: '總審：大運逐運詳批', until: 620 },
+    { label: '總審：流年評語', until: 720 },
     { label: '整理圖表與報告', until: 750 },
   ],
   yearly: [
     { label: '整理八字與流年星曜數據', until: 5 },
-    { label: 'DeepSeek · Qwen · Gemini Neon 三模型初批', until: 150 },
-    { label: 'Gemini 總審：整體運程', until: 280 },
-    { label: 'Gemini 總審：事業、財運、感情、健康、逐月吉凶', until: 400 },
+    { label: '初步會診', until: 150 },
+    { label: '總審：整體運程', until: 280 },
+    { label: '總審：事業、財運、感情、健康、逐月吉凶', until: 400 },
     { label: '整理圖表與報告', until: 420 },
   ],
   yearly_qa: [
     { label: '整理命盤與問事資料', until: 5 },
-    { label: 'DeepSeek · Qwen · Gemini Neon 三模型初批', until: 150 },
-    { label: 'Gemini 總審：問事吉凶與應期', until: 300 },
+    { label: '初步會診', until: 150 },
+    { label: '總審：問事吉凶與應期', until: 300 },
     { label: '整理圖表與報告', until: 320 },
   ],
   continue: [
-    { label: 'Gemini 接續撰寫餘下章節', until: 260 },
+    { label: '接續撰寫餘下章節', until: 260 },
     { label: '整理圖表與報告', until: 280 },
   ],
 };
@@ -970,7 +970,7 @@ function AiLoading({ type, startedAt }: { type: AnalysisType | 'continue'; start
         <LogoMark size={44} animated />
         <div className="min-w-0 flex-1">
           <div className="font-serif text-sm font-bold text-amber-100 sm:text-base">
-            {type === 'continue' ? '正在生成餘下報告' : '多個 AI 模型正在會診'}
+            {type === 'continue' ? '正在生成餘下報告' : '正在會診批算'}
           </div>
           <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400 sm:text-xs">報告在後台生成，可切換視窗或關閉屏幕；完成後會自動存檔並寄到你的電郵。</p>
         </div>
@@ -1375,7 +1375,7 @@ function AiAnalysis({
   );
 
   return (
-    <SectionCard id="ai" icon={Sparkles} title="AI 星平合參會診中心" subtitle="DeepSeek · Qwen · Gemini Neon 初批，Gemini Carbon 總審" accent>
+    <SectionCard id="ai" icon={Sparkles} title="AI 星平合參會診中心" subtitle="初步會診後由總審定稿" accent>
       <div className="flex flex-col gap-3">
         <SegmentedTabs tabs={ANALYSIS_TABS} value={activeTab} onChange={setActiveTab} busy={loadingTab} />
 
@@ -1459,7 +1459,7 @@ function AiAnalysis({
             ? '請先登入後再解盤'
             : activeTab === 'deep'
               ? loading
-                ? 'AI 多模型會診中…'
+                ? '會診批算中…'
                 : report.text
                   ? '重新生成深度解盤'
                   : '生成深度解盤'

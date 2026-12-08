@@ -868,7 +868,7 @@ ${QIZHENG_REFERENCE_DOCS}`;
     const scoreSpec = scoreBlockSpec(type, baziData?.dayyun);
     initialSystemPrompt += `${scoreSpec}
 
-【初稿篇幅】：你是三份初稿之一。請寫齊所有章節；三層都用條列重點，每條一行，不要長篇。結論最多 5 條。${
+【初稿篇幅】：你是三份初稿之一。請寫齊所有章節；三層都用條列重點，每條一行，不要長篇。結論最多 5 條。正文不要寫出 AI、模型或供應商名稱。${
       type === 'deep'
         ? '唯第四至六節例外：不設字數及條數限制，把八字與七政四餘所見之吉凶事盡量全部寫出。第四至六節按該節格式只寫結果，但初稿每條後可用括號附極簡依據，供總審核對。'
         : type === 'yearly'
@@ -935,7 +935,7 @@ ${QIZHENG_REFERENCE_DOCS}`;
 
       const chapters = reportChapters(type, targetGanZhiStr, DEEP_REPORT_YEAR);
       const reviewShared = `你是一位權威八字命理與七政四餘的總審閱官，精通子平八字、《滴天髓徵義》、《造化元鑰》、《子平一得》、神峰通考、《鄭氏星案》、《果老星宗》與《星學大成》。
-請根據命盤與初稿，寫出給命主閱讀的最終報告，不要顯示審閱過程。
+請根據命盤與初稿，寫出給命主閱讀的最終報告，不要顯示審閱過程。報告正文不可出現任何 AI、模型、供應商或初稿來源的名稱。
 用神、格局必須唯一；男命論妻、女命論夫；有殺先論殺；地支除本氣與月令藏元外不可捉用神。
 所有七政四餘論斷必須依據【指定七政四餘批算法則】；初稿中與指定法則不符的星盤論斷，一律按法則改正或刪除。
 八字與七政四餘星盤論斷相違反時（吉凶、應期、宮位所主之事），星平合參結論一律以七政四餘星盤為主，八字為輔。${chartOverrideBlock}
@@ -958,9 +958,9 @@ ${ADMIN_REFERENCE_DOCS}`;
       const draftsBlock = (focus?: { start: RegExp; end: RegExp }) =>
         (
           [
-            ['DeepSeek', draftDeepseek],
-            ['Qwen', draftQwen],
-            ['Gemini Neon', draftNeon],
+            ['初稿甲', draftDeepseek],
+            ['初稿乙', draftQwen],
+            ['初稿丙', draftNeon],
           ] as const
         )
           .map(([name, text]) => {
@@ -1061,7 +1061,7 @@ ${i === 0 ? '' : `上一段已完成，結尾如下（供銜接，勿重寫）�
       after(() => recordService('failed').catch((e) => console.error('[stats] record failed', e)));
       return NextResponse.json(
         {
-          error: 'Gemini 總審閱未能完成，分析失敗。請按「重新批算」再試一次。',
+          error: '總審未能完成，分析失敗。請按「重新批算」再試一次。',
           failed: true,
           details: executionErrors,
         },

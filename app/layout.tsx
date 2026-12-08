@@ -15,7 +15,7 @@ const geistMono = Geist_Mono({
 
 export const metadata: Metadata = {
   title: '算命網 · 星平合參八字排盤與 AI 命理分析 | CalYourLife',
-  description: '子平八字四柱排盤、藏干餘氣十神、大運流年，結合七政四餘星盤與多模型 AI 會診，提供深度解盤、流年批算與問事。',
+  description: '子平八字四柱排盤、藏干餘氣十神、大運流年，結合七政四餘星盤與 AI 會診，提供深度解盤、流年批算與問事。',
   appleWebApp: { title: '算命網', statusBarStyle: 'black-translucent' },
 };
 
